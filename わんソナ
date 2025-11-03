@@ -1,0 +1,162 @@
+// App.tsx (Expo / Snackで動くシングル画面MVP例)
+import React, { useEffect, useMemo, useState } from "react";
+import { View, Text, Button, FlatList, ActivityIndicator, Alert } from "react-native";
+import * as Location from "expo-location";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
+type DogProfile = {
+  size: "small" | "medium" | "large";
+  ageYears: number;
+  shortNosed: boolean;
+  blackCoat: boolean;
+  thunderSensitive: boolean;
+};
+
+type HourRow = {
+  time: string; // ISO
+  temp: number; // °C
+  rh: number;   // %
+  wind: number; // m/s
+  uv: number;   // index
+  pop: number;  // %
+  wcode: number;// WMO weathercode
+};
+
+const DEFAULT_DOG: DogProfile = {
+  size: "large",
+  ageYears: 3,
+  shortNosed: false,
+  blackCoat: false,
+  thunderSensitive: false,
+};
+
+export default function App() {
+  const [dog, setDog] = useState<DogProfile>(DEFAULT_DOG);
+  const [rows, setRows] = useState<HourRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [decision, setDecision] = useState<"行った" | "短時間" | "中止" | null>(null);
+
+  useEffect(() => { (async () => {
+    const saved = await AsyncStorage.getItem("dogProfile");
+    if (saved) setDog(JSON.parse(saved));
+  })(); }, []);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== "granted") {
+        Alert.alert("位置情報が必要です", "現在地の天気で安全度を出すために許可してください");
+        setLoading(false); return;
+      }
+      const loc = await Location.getCurrentPositionAsync({});
+      const { latitude, longitude } = loc.coords;
+
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${latitude}&longitude=${longitude}&hourly=temperature_2m,relative_humidity_2m,precipitation_probability,uv_index,wind_speed_10m,weathercode&timezone=auto`;
+      const res = await fetch(url);
+      const json = await res.json();
+
+      const times: string[] = json.hourly.time;
+      const t = json.hourly.temperature_2m;
+      const rh = json.hourly.relative_humidity_2m;
+      const uv = json.hourly.uv_index;
+      const wind = json.hourly.wind_speed_10m;
+      const pop = json.hourly.precipitation_probability;
+      const wc = json.hourly.weathercode;
+      const out: HourRow[] = times.map((time: string, i: number) => ({
+        time,
+        temp: t[i],
+        rh: rh[i],
+        wind: wind[i],
+        uv: uv[i],
+        pop: pop[i],
+        wcode: wc[i],
+      }));
+      setRows(out.slice(0, 24)); // まず24時間ぶん
+    } catch (e:any) {
+      Alert.alert("取得に失敗", e?.message ?? "unknown");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // 簡易リスク計算（閾値は後で調整可能）
+  const scored = useMemo(() => {
+    const score = (r: HourRow) => {
+      // 熱ストレス（温湿度）: 0-100
+      const heatIndex = r.temp + (r.rh/100)*5; // 簡易
+      let s = 0;
+      s += Math.max(0, (heatIndex - 25)*3); // 25°C相当から増点
+      s += Math.max(0, (r.uv - 5)*4);       // UV>5で加点
+      s += Math.max(0, (r.pop - 60)*0.5);   // 降水確率60%以上で加点
+      if ([95,96,99].includes(r.wcode)) s += 25; // 雷気配
+      // 犬の個性補正
+      if (dog.size === "large") s += 6;
+      if (dog.shortNosed) s += 10;
+      if (dog.blackCoat) s += 6;
+      if (dog.ageYears <= 1 || dog.ageYears >= 8) s += 6;
+      return Math.min(100, Math.max(0, Math.round(s)));
+    };
+    return rows.map(r => ({ ...r, risk: score(r) }))
+               .sort((a,b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+  }, [rows, dog]);
+
+  const overall = useMemo(() => {
+    if (!scored.length) return null;
+    const now = scored[0];
+    const risk = now.risk;
+    const level = risk < 35 ? "🟢 快適" : risk < 65 ? "🟡 注意" : "🔴 危険";
+    const reason = (() => {
+      if ([95,96,99].includes(now.wcode)) return "雷の可能性。無理せず屋内へ。";
+      if (now.uv >= 7) return "UVが強い。肉球と目の保護を。";
+      if (now.risk >= 65) return "温湿度が高め。短時間＋給水を徹底。";
+      if (now.risk >= 35) return "やや蒸し暑い。木陰・風の通る場所を選択。";
+      return "とても歩きやすい条件。様子を見ながら。";
+    })();
+    const actions = [
+      now.risk >= 65 ? "場所：日陰ルート/芝" : "場所：木陰多め",
+      now.uv >= 7 ? "持ち物：肉球保護/クール用品" : "持ち物：お水",
+      now.risk >= 65 ? "時間帯：より涼しい時間へ後ろ倒し" : "時間帯：今〜1時間以内",
+    ];
+    // 次ベスト（今後6hで最小リスク）
+    const next6 = scored.slice(0, 6);
+    const best = next6.reduce((min, cur) => cur.risk < min.risk ? cur : min, next6[0]);
+    return { level, reason, actions, bestSlot: best?.time };
+  }, [scored]);
+
+  if (loading) return <View style={{flex:1,alignItems:"center",justifyContent:"center"}}><ActivityIndicator/></View>;
+
+  return (
+    <View style={{ flex:1, padding:16, gap:12 }}>
+      <Text style={{ fontSize:20, fontWeight:"600" }}>わんソナ（MVP）</Text>
+      <Button title="現在地の天気を読み込む" onPress={load}/>
+      {overall && (
+        <View style={{ padding:12, borderWidth:1, borderRadius:8 }}>
+          <Text style={{ fontSize:18 }}>{overall.level}</Text>
+          <Text style={{ marginTop:4 }}>{overall.reason}</Text>
+          <Text style={{ marginTop:8 }}>行動提案：</Text>
+          {overall.actions.map((a,i)=>(<Text key={i}>・{a}</Text>))}
+          {overall.bestSlot && <Text style={{ marginTop:8 }}>次ベスト時間帯：{new Date(overall.bestSlot).toLocaleTimeString()}</Text>}
+        </View>
+      )}
+      <Text style={{ marginTop:12, fontWeight:"600" }}>時間別（今日）</Text>
+      <FlatList
+        data={scored}
+        keyExtractor={(x)=>x.time}
+        renderItem={({item}) => (
+          <View style={{ flexDirection:"row", justifyContent:"space-between", paddingVertical:6 }}>
+            <Text>{new Date(item.time).getHours()}時</Text>
+            <Text>{item.temp}°C / RH{item.rh}% / UV{item.uv} / 風{item.wind}m/s / 降水{item.pop}%</Text>
+            <Text>{item.risk}</Text>
+          </View>
+        )}
+      />
+      <View style={{ flexDirection:"row", gap:8, marginTop:8 }}>
+        <Button title="行った" onPress={()=>setDecision("行った")}/>
+        <Button title="短時間" onPress={()=>setDecision("短時間")}/>
+        <Button title="中止" onPress={()=>setDecision("中止")}/>
+      </View>
+      {decision && <Text style={{ marginTop:8 }}>今日の決定：{decision}</Text>}
+    </View>
+  );
+}
